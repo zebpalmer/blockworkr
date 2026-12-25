@@ -31,6 +31,10 @@ Blockworkr can be started with this docker run command:
  this will make the resulting unified output available at `http://localhost:8080/unified.txt`. Make sure that the 
  config file is in the appropriate path as there is no default config for blockworkr. If the file is not present, 
  the container will fail. 
+
+ The container runs as uid 1000, so the config file must be readable by that user. It still listens on port 80, which
+ needs Docker 20.10 or newer, or a Kubernetes runtime that lets unprivileged containers bind low ports (the default
+ from containerd 2.0). 
  
 ##### Docker Latest
 Currently, we are only pushing a `latest` docker tag. This tag follows the `master` branch on git, so it may change 
