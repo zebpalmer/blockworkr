@@ -25,6 +25,9 @@ RUN python -m pip install --no-cache-dir /blockworkr*.tar.gz \
   && rm -rf /blockworkr*.tar.gz \
   && mkdir /etc/blockworkr
 
+RUN useradd --uid 1000 --create-home --shell /usr/sbin/nologin blockworkr
+USER 1000
+
 HEALTHCHECK --interval=15s --timeout=5s \
   CMD curl -f http://localhost/healthz || exit 1
 
