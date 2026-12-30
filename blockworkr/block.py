@@ -23,16 +23,30 @@ update_inprogress = Gauge(
 )
 
 
+def _get_frequency(cfg):
+    if not cfg:
+        return 24
+    if "frequency" in cfg:
+        return cfg["frequency"]
+    return cfg.get("Frequency", 24)
+
+
 class Block(SVCObj):
     def __init__(self, cfg=None, cron=True):
         if cfg:
             self.cfg = cfg
-        self._all_lists = all_lists(cfg)
+        elif self.svc and self.svc.cfg:
+            self.cfg = self.svc.cfg
+        else:
+            self.cfg = {}
+        self._all_lists = all_lists(self.cfg)
         self._list_data = None
         self._combinations = {}
         # self.disk_cache = self.cfg.get("disk_cache", None)
-        self.frequency = self.cfg.get("Frequency", 24)
+        self.frequency = _get_frequency(self.cfg)
         self.data = {}
+        self._config_lock = Lock()
+        self._config_generation = 0
         self._update_lock = Lock()
         self._update_thread = None
         self._update_thread_lock = Lock()
@@ -41,6 +55,27 @@ class Block(SVCObj):
         if cron:
             sched = Thread(target=self._cron, daemon=True)
             sched.start()
+
+    def apply_config(self, cfg):
+        with self._config_lock:
+            self.cfg = cfg
+            self._all_lists = all_lists(cfg)
+            self.frequency = _get_frequency(cfg)
+            self._config_generation += 1
+            self._ts_next_update = datetime.utcnow()
+
+    def reload_config(self):
+        """
+        Check whether the underlying SVC config file has changed and apply it if valid.
+
+        Returns True if a new configuration was applied, False otherwise.
+        """
+        if not self.svc or not hasattr(self.svc, "reload_config"):
+            return False
+        if not self.svc.reload_config():
+            return False
+        self.apply_config(self.svc.cfg)
+        return True
 
     def ready(self):
         dataready = False
@@ -81,9 +116,10 @@ class Block(SVCObj):
             self.check_update()
             sleep(60)
 
-    def check_update(self):
-        if self._ts_next_update < datetime.utcnow():
-            self.update()
+    def check_update(self, background=True):
+        reloaded = self.reload_config()
+        if reloaded or self._ts_next_update <= datetime.utcnow():
+            self.update(background=background)
 
     @update_inprogress.track_inprogress()
     def _update_blockdata(self):
@@ -97,16 +133,27 @@ class Block(SVCObj):
         logging.debug("blockdata is updating")
         start = datetime.utcnow()
         with self._update_thread_lock:
-            self._list_data = self.get_all_lists_data(self._all_lists)
+            with self._config_lock:
+                cfg_snapshot = self.cfg
+                lists_snapshot = set(self._all_lists)
+                frequency_snapshot = self.frequency
+                gen_snapshot = self._config_generation
+
+            list_data = self.get_all_lists_data(lists_snapshot)
             fetch_latency = (datetime.utcnow() - start).total_seconds()
             logging.debug(
                 f"blocklist data has been retrieved. elapsed time: {round(fetch_latency)}s"
             )
-            self._combinations = parse_combinations(
-                self.cfg["combinations"], self._list_data
-            )
-            self._ts_updated = datetime.utcnow()
-            self._ts_next_update = datetime.utcnow() + timedelta(hours=self.frequency)
+            combinations = parse_combinations(cfg_snapshot["combinations"], list_data)
+            now = datetime.utcnow()
+            with self._config_lock:
+                self._list_data = list_data
+                self._combinations = combinations
+                self._ts_updated = now
+                if self._config_generation == gen_snapshot:
+                    self._ts_next_update = now + timedelta(hours=frequency_snapshot)
+                else:
+                    self._ts_next_update = now
             latency = (datetime.utcnow() - start).total_seconds()
             logging.debug(
                 f"blockdata has been updated, elapsed time: {round(latency)}s"
@@ -238,9 +285,11 @@ def unifi_lists(data):
 
 def all_lists(cfg):
     lists = set()
+    if not cfg:
+        return lists
     for combo in cfg.get("combinations", []):
         for ltype in ["whitelists", "blocklists"]:
-            for url in cfg["combinations"][combo][ltype]:
+            for url in cfg["combinations"][combo].get(ltype) or []:
                 lists.add(url)
     return lists
 
@@ -255,7 +304,7 @@ def parse_combinations(combinations, list_data):
 def parse_combo(combo_name, config, list_data):
     data = {"whitelists": {}, "blocklists": {}}
     for list_type in ["whitelists", "blocklists"]:
-        for url in config.get(list_type, []):
+        for url in config.get(list_type) or []:
             data[list_type][url] = list_data.get(url, set())
     data["whitelisted"], data["blocklisted"], data["unified"] = unifi_lists(data)
     data["combo_metrics"] = combo_metrics(combo_name, data)
